@@ -1,9 +1,3 @@
-local function hello()
-    return 1, 2, 3
+if true and false then
+    print("yay")
 end
-
-local a, b, c, d = hello()
-
-print(a, b, c, d)
-
-

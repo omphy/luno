@@ -1,3 +1,5 @@
+use crate::span::Span;
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct JumpLabel(pub usize);
 
@@ -6,6 +8,14 @@ pub struct VirtualVar(pub usize);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct FunctionId(pub usize);
+
+/// An expanded representation of upvalues
+#[derive(Debug, Default, Clone)]
+pub struct CUpvalue {
+    pub pos: usize,
+    pub direct: bool,
+    pub name: String
+}
 
 #[derive(Debug, Clone)]
 pub enum Operator {
@@ -34,12 +44,13 @@ pub enum IrInstruction {
     LoadString { dest: VirtualVar, value: String },
     LoadFloat { dest: VirtualVar, value: f64 },
     LoadBool { dest: VirtualVar, value: bool },
-    LoadFunction { dest: VirtualVar, function: Vec<IrInstruction> },
+    LoadFunction { dest: VirtualVar, function: Vec<IrInstruction>, spans: Vec<Span>, upvalues: Vec<CUpvalue>, num_params: usize },
     LoadNil(VirtualVar),
     
     // Branching
-    SkipOnTrue(VirtualVar),
+    SkipIf(VirtualVar, bool),
     JumpIfFalse { dest: JumpLabel, src: VirtualVar },
+    JumpIfTrue { dest: JumpLabel, src: VirtualVar },
     Jump(JumpLabel),
     Label(JumpLabel),
     
@@ -53,6 +64,11 @@ pub enum IrInstruction {
     // Globals
     GetGlobal { dest: VirtualVar, name: String },
     SetGlobal { src: VirtualVar, name: String },
+
+    // Upvalues
+    GetUpvalue { dest: VirtualVar, upvalue: usize },
+    SetUpvalue { src: VirtualVar, upvalue: usize },
+    CloseUpvalue(VirtualVar),
     
     // Objects
     GetField { dest: VirtualVar, object: VirtualVar, index: VirtualVar },
@@ -62,6 +78,7 @@ pub enum IrInstruction {
     NewArray(VirtualVar),
     NewTable(VirtualVar),
     AppendArray { dest: VirtualVar, src: VirtualVar },
+    Length { dest: VirtualVar, src: VirtualVar },
     
     // Misc
     Binary { dest: VirtualVar, left: VirtualVar, right: VirtualVar, op: Operator },
@@ -113,7 +130,7 @@ impl IrInstruction {
                 }
             },
             Self::Call { callee, args, multret: _ } => {
-                f(callee, Def);
+                f(callee, Use); // BUGFIX: Callee is used, not defined
                 for arg in args {
                     f(arg, Use);
                 }
@@ -132,27 +149,64 @@ impl IrInstruction {
             Self::GetGlobal { dest, name: _ } => f(dest, Def),
             Self::GetReturn { dest, index: _ } => f(dest, Def),
             Self::JumpIfFalse { dest: _, src } => f(src, Use),
+            Self::JumpIfTrue { dest: _, src } => f(src, Use),
             Self::LoadBool { dest, value: _ } => f(dest, Def),
             Self::LoadFloat { dest, value: _ } => f(dest, Def),
-            Self::LoadFunction { dest, function: _ } => f(dest, Def),
+            Self::LoadFunction { dest, upvalues, .. } => {
+                f(dest, Def);
+                // direct captures name a register of this function, so they are register uses
+                for uv in upvalues.iter_mut().filter(|u| u.direct) {
+                    let mut var = VirtualVar(uv.pos);
+                    f(&mut var, Use);
+                    uv.pos = var.0; // written back, so the remap rewrites the descriptor
+                }
+            }
             Self::LoadNil(dest) => f(dest, Def),
             Self::LoadString { dest, value: _ } => f(dest, Def),
             Self::SetGlobal { src, name: _ } => f(src, Use),
-            Self::SkipOnTrue(src) => f(src, Use),
+            Self::SkipIf(src, val) => f(src, Use),
             Self::Label(_) => {},
             Self::AppendArray { dest, src } => {
-                f(dest, Def);
+                f(dest, Use); // BUGFIX: Target object is modified through its pointer, treating this solely as a `Use` in liveness
                 f(src, Use);
             }
             Self::NewArray(dest) => f(dest, Def),
             Self::NewTable(dest) => f(dest, Def),
             Self::Noop => {},
             Self::Jump(_) => {},
+            Self::CloseUpvalue(var) => f(var, Use),
             Self::Ret { start, offset, multret: _  } => {
-                for reg in *start..=*start+*offset {
+                for reg in *start..*start+*offset { // BUGFIX: Correct loop bounds (.. excludes offset, ..= included an unmapped ghost register)
                     f(&mut VirtualVar(reg as usize), Use);
                 }
             }
+            Self::Length { dest, src } => {
+                f(dest, Def);
+                f(src, Use);
+            }
+            Self::GetUpvalue { dest, upvalue: _ } => f(dest, Def),
+            Self::SetUpvalue { src, upvalue: _ } => f(src, Use),
+        }
+    }
+}
+
+impl IrInstruction {
+    /// Gets the destination register for instructions that are safe to modify or eliminate (eg. dont trigger metamethods)
+    pub fn get_pure_dest_mut(&mut self) -> Option<&mut VirtualVar> {
+        match self {
+            Self::LoadString { dest, .. } |
+            Self::LoadFloat { dest, .. } |
+            Self::LoadBool { dest, .. } |
+            Self::LoadNil(dest) |
+            Self::LoadFunction { dest, .. } |
+            Self::Copy { dest, .. } |
+            Self::Length { dest, .. } |
+            Self::NewArray(dest) |
+            Self::NewTable(dest) |
+            Self::Array { dest, .. } |
+            Self::Table { dest, .. } |
+            Self::GetReturn { dest, .. } => Some(dest),
+            _ => None,
         }
     }
 }

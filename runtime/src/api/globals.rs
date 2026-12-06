@@ -14,9 +14,12 @@ impl IntoVariable for f64 {
 // Heap objects
 impl IntoVariable for Chunk {
     fn into_variable(self, vm: &mut VM) -> Variable {
-        // Allocate space to store it
-        let heap_index = vm.functions.insert(self);
-        Variable::Function(heap_index)
+        Variable::Function(vm.new_closure(self))
+    }
+}
+impl IntoVariable for &str {
+    fn into_variable(self, vm: &mut VM) -> Variable {
+        Variable::String(vm.intern_string(self))
     }
 }
 

@@ -2,11 +2,16 @@ use crate::ast::{self, Expression, Statement};
 use crate::token::*;
 use std::string::String;
 use logos::Logos;
+use runtime::span::Span;
 
 // Parser struct
 struct Parser<'a> {
     // Peekable iterator so we can look ahead at tokens without consuming them
-    lexer: std::iter::Peekable<logos::Lexer<'a, Token>>,
+    lexer: std::iter::Peekable<logos::SpannedIter<'a, Token>>,
+    /// Byte offset where the most recently consumed token ended
+    prev_end: usize,
+    /// Source length, used as the start offset at EOF
+    eof: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -15,15 +20,17 @@ impl<'a> Parser<'a> {
     /// Create a new parser
     fn new(source: &'a str) -> Self {
         Self {
-            lexer: Token::lexer(source).peekable(),
+            lexer: Token::lexer(source).spanned().peekable(),
+            prev_end: 0,
+            eof: source.len()
         }
     }
 
     /// Get the next token without advancing
     fn peek(&mut self) -> Option<&Token> {
         match self.lexer.peek() {
-            Some(Ok(token)) => Some(token),
-            Some(Err(_)) => panic!("Lexer error: Encountered an unrecognized token!"),
+            Some((Ok(token), _)) => Some(token),
+            Some((Err(_), _)) => panic!("Lexer error: Encountered an unrecognized token!"),
             None => None,
         }
     }
@@ -31,10 +38,26 @@ impl<'a> Parser<'a> {
     /// Get the next token while advancing
     fn advance(&mut self) -> Option<Token> {
         match self.lexer.next() {
-            Some(Ok(token)) => Some(token),
-            Some(Err(_)) => panic!("Lexer error: Encountered an unrecognized token!"),
+            Some((Ok(token), span)) => {
+                self.prev_end = span.end;
+                Some(token)
+            }
+            Some((Err(_), _)) => panic!("Lexer error: Encountered an unrecognized token!"),
             None => None,
         }
+    }
+
+    /// Byte offset where the next token starts
+    fn next_start(&mut self) -> usize {
+        match self.lexer.peek() {
+            Some((_, span)) => span.start,
+            None => self.eof,
+        }
+    }
+
+    /// Span from `start` to the end of the last consumed token
+    fn span_from(&self, start: usize) -> Span {
+        Span::new(start, self.prev_end)
     }
 
     /// Check if the next token was the expected one without advancing
@@ -81,12 +104,13 @@ impl<'a> Parser<'a> {
     /// For example, in `1 + 2 * 3`, even though `+` comes earlier, `*` has a higher priority and will be nested deeper in the AST.
     fn infix_binding_power(token: &Token) -> Option<(u8, u8)> {
         match token {
-            Token::Equal | Token::NotEqual => Some((16, 17)),
-            Token::Less | Token::LessEq | Token::More | Token::MoreEq => Some((20, 21)),
-            Token::Concat => Some((25, 26)),
+            Token::Or => Some((10, 11)),
+            Token::And => Some((12, 13)),
+            Token::Equal | Token::NotEqual | Token::Less | Token::LessEq | Token::More | Token::MoreEq => Some((20, 21)),
+            Token::Concat => Some((26, 25)),
             Token::Plus | Token::Minus => Some((30, 31)),
             Token::Multiply | Token::Divide => Some((40, 41)),
-            Token::Exponent => Some((50, 51)),
+            Token::Exponent => Some((51, 50)),
             Token::ParenthesisOpen => Some((60, 61)),
             Token::SquareBracketOpen => Some((80, 81)), 
             Token::Dot | Token::Colon => Some((80, 81)),
@@ -101,6 +125,7 @@ impl<'a> Parser<'a> {
 
     /// Pratt parsing algorithm for parsing expressions
     fn parse_expression_bp(&mut self, min_bp: u8) -> Expression {
+        let start = self.next_start();
         let mut lhs = match self.advance() {
             // Number
             Some(Token::Number(n)) => Expression::Number(n),
@@ -190,10 +215,29 @@ impl<'a> Parser<'a> {
             }
             // Unary minus (-value)
             Some(Token::Minus) => {
-                let rhs = self.parse_expression_bp(70);
+                let rhs = self.parse_expression_bp(45);
                 Expression::Unary {
                     operator: "-".to_string(),
                     right: Box::new(rhs),
+                    span: self.span_from(start),
+                }
+            }
+            // Length operator (#value)
+            Some(Token::Hashtag) => {
+                let rhs = self.parse_expression_bp(45);
+                Expression::Unary {
+                    operator: "#".to_string(),
+                    right: Box::new(rhs),
+                    span: self.span_from(start),
+                }
+            }
+            // Logical not (not value)
+            Some(Token::Not) => {
+                let rhs = self.parse_expression_bp(45);
+                Expression::Unary {
+                    operator: "not".to_string(),
+                    right: Box::new(rhs),
+                    span: self.span_from(start),
                 }
             }
             other => panic!("Expected an expression, found {:?}", other),
@@ -238,11 +282,9 @@ impl<'a> Parser<'a> {
                     self.consume(Token::ParenthesisClose)
                     .expect("Expected closing parenthesis ')' after arguments");
                 
-                lhs = Expression::Call {
-                        callee: Box::new(lhs),
-                        arguments,
-                    };
+                    lhs = Expression::Call { callee: Box::new(lhs), arguments, span: self.span_from(start) };
                 }
+                
                 // Computed field access (obj[expr])
                 Token::SquareBracketOpen => {
                     let index = self.parse_expression();
@@ -253,7 +295,8 @@ impl<'a> Parser<'a> {
                     lhs = Expression::Field {
                         object: Box::new(lhs),
                         index: Box::new(index),
-                        computed: true
+                        computed: true,
+                        span: self.span_from(start),
                     };
                     
                 }
@@ -264,7 +307,8 @@ impl<'a> Parser<'a> {
                     lhs = Expression::Field {
                         object: Box::new(lhs),
                         index: Box::new(Expression::String(field)),
-                        computed: true
+                        computed: true,
+                        span: self.span_from(start),
                     };
                     
                 }
@@ -294,6 +338,7 @@ impl<'a> Parser<'a> {
                         object: Box::new(lhs),
                         method_name,
                         arguments,
+                        span: self.span_from(start),
                     };
                 }
             
@@ -308,6 +353,7 @@ impl<'a> Parser<'a> {
                     left: Box::new(lhs),
                     operator,
                     right: Box::new(rhs),
+                    span: self.span_from(start),
                 }
             }
 
@@ -322,6 +368,8 @@ impl<'a> Parser<'a> {
                         Token::Exponent => "^".to_string(),
 
                         // Boolean
+                        Token::And => "and".to_string(),
+                        Token::Or => "or".to_string(),
                         Token::Equal => "==".to_string(),
                         Token::NotEqual => "~=".to_string(),
                         Token::Less => "<".to_string(),
@@ -339,6 +387,7 @@ impl<'a> Parser<'a> {
                         left: Box::new(lhs),
                         operator,
                         right: Box::new(rhs),
+                        span: self.span_from(start),
                     }
                 }
             }
@@ -376,6 +425,7 @@ impl<'a> Parser<'a> {
             // Function declaration
             Some(Token::Function) => {
                 self.advance(); // consume 'function'
+                let start = self.next_start();
                 
                 // Parse table.field:func()
                 let mut target = Expression::Variable(self.consume_identifier());
@@ -389,6 +439,7 @@ impl<'a> Parser<'a> {
                         object: Box::new(target),
                         index: Box::new(Expression::String(field)),
                         computed: true,
+                        span: self.span_from(start)
                     };
                 }
 
@@ -400,6 +451,7 @@ impl<'a> Parser<'a> {
                         object: Box::new(target),
                         index: Box::new(Expression::String(method)),
                         computed: true,
+                        span: self.span_from(start)
                     };
                     is_method = true; // :
                 }
@@ -506,6 +558,21 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_if()
             }
+            // `for ... do ... end`
+            Some(Token::For) => {
+                self.advance();
+                self.parse_for()
+            }
+            // `break`
+            Some(Token::Break) => {
+                self.advance();
+                Statement::Break
+            }
+            // `continue`
+            Some(Token::Continue) => {
+                self.advance();
+                Statement::Continue
+            }
 
             // `var = ...` and `func()`
             _ => {
@@ -527,9 +594,15 @@ impl<'a> Parser<'a> {
                     Statement::Assignment { targets, values }
                 } else {
                     if targets.len() > 1 {
-                        panic!("Unexpected ',' - multiple expressions are only allowed in assignments");
+                        panic!("unexpected ',' multiple expressions are only allowed in assignments");
                     }
-                    Statement::Expr(targets.pop().unwrap())
+                    let expr = targets.pop().unwrap();
+                    match expr {
+                        Expression::Call { .. } | Expression::MethodCall { .. } => {
+                            Statement::Expr(expr)
+                        }
+                        _ => panic!("expected statement, found expression '{:?}'", expr),
+                    }
                 }
             }
         }
@@ -568,33 +641,31 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // Block like `do end`, `while do` and `if then`
-    fn parse_block(&mut self) -> Statement {
+    /// Parses statements until `end`, `else`, `elseif` or EOF. Does NOT consume the terminator.
+    fn parse_block_body(&mut self) -> Statement {
         let mut statements = Vec::new();
 
-        while self.peek().is_some() {
-            // println!("{:?}", self.peek());
-            let token = self.peek();
-
-            // Stop parsing if we hit and `end`, `else` or `elseif`
-            if token == Some(&Token::End) {
-                self.advance();
-                break;
-            } else if token == Some(&Token::Else) || token == Some(&Token::ElseIf) {
+        while let Some(token) = self.peek() {
+            if matches!(token, Token::End | Token::Else | Token::ElseIf) {
                 break;
             }
-
-            // Compile line
             statements.push(self.parse_statement());
         }
 
         Statement::BlockScope { statements }
     }
 
+    // Block like `do end`, `while do` and `if then`
+    fn parse_block(&mut self) -> Statement {
+        let body = self.parse_block_body();
+        self.consume(Token::End).expect("Expected 'end' to close block");
+        body
+    }
+
     // While loops
     fn parse_while(&mut self) -> Statement {
         let condition = self.parse_expression();
-        let _ = self.consume(Token::Do);
+        self.consume(Token::Do).expect("Expected 'do' when parsing while loop");
         let body = Box::new(self.parse_block());
 
         Statement::WhileLoop { condition, body }
@@ -603,29 +674,39 @@ impl<'a> Parser<'a> {
     // If statements
     fn parse_if(&mut self) -> Statement {
         let condition = self.parse_expression();
-        let _ = self.consume(Token::Then);
-        // Compile the main branch first
-        let then_branch = Box::new(self.parse_block());
+        self.consume(Token::Then).expect("Expected 'then' after condition");
+        let then_branch = Box::new(self.parse_block_body());
 
-        // Compile any other branches
         let else_branch = match self.peek() {
             Some(Token::Else) => {
                 self.advance();
-                Some(Box::new(self.parse_block()))
+                Some(Box::new(self.parse_block())) // consumes the `end`
             }
-            // Nested if statement
             Some(Token::ElseIf) => {
                 self.advance();
-                Some(Box::new(self.parse_if()))
+                Some(Box::new(self.parse_if())) // the inner if consumes the shared `end`
             }
-            _ => None,
+            _ => {
+                self.consume(Token::End).expect("Expected 'end' to close if");
+                None
+            }
         };
 
-        Statement::If {
-            condition,
-            then_branch,    
-            else_branch,
-        }
+        Statement::If { condition, then_branch, else_branch }
+    }
+
+    // deal with the _ = later
+    fn parse_for(&mut self) -> Statement {
+        let index = self.consume_identifier();
+        let _ = self.consume(Token::Assign);
+        let start = Box::new(self.parse_expression());
+        let _ = self.consume(Token::Comma);
+        let end = Box::new(self.parse_expression());
+
+        let _ = self.consume(Token::Do);
+        let body = Box::new(self.parse_block());
+
+        Statement::ForLoop { index, start, end, body }
     }
 }
 

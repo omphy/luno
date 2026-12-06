@@ -109,6 +109,17 @@ impl VM {
         }
     }
 
+    pub fn get_i64(&self, index: usize) -> Result<i64, crate::RuntimeError> {
+        let var = self.call_stack.get(index).copied().unwrap_or(Variable::Nil);
+
+        // Type check
+        if let Variable::Float(f) = var  {
+            Ok(f as i64)
+        } else {
+            Err(RuntimeError::TypeError(format!("expected number, got {}", var.type_name())))
+        }
+    }
+
     pub fn get_bool(&self, index: usize) -> Result<bool, crate::RuntimeError> {
         let var = self.call_stack.get(index).copied().unwrap_or(Variable::Nil);
 
@@ -122,7 +133,7 @@ impl VM {
 
     /// Creates and returns a new VM function using a `NativeFn`
     pub fn new_function(&mut self, func: NativeFn) -> Variable {
-        Variable::Function(self.functions.insert(create_rust_function(func)))
+        Variable::Function(self.new_closure(create_rust_function(func)))
     }
 
     /// Creates and returns a new Table

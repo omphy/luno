@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
+use crate::span::{Source, Span};
 use crate::utils::set_index;
 use crate::rust_functions::NativeFn;
+use crate::vm::Upvalue;
 #[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64", feature = "jit"))]
 use crate::vm::VmContext;
 
@@ -33,12 +37,13 @@ pub enum Opcode {
     LTEQ,
     EQ,
     NOTEQ,
-    SKIP_ON_TRUE,
+    TEST,
     JMP,
 
     // Closure opcode
-    // GET_UPVAL,
-    // SET_UPVAL,
+    GET_UPVALUE,
+    SET_UPVALUE,
+    CLOSE_UPVALUE,
 
     // Function opcode
     CALL,
@@ -55,6 +60,7 @@ pub enum Opcode {
     GET_FIELD,
     SET_FIELD,
     APPEND_ARRAY,
+    LEN,
 }
 
 /// Return a readable name for an opcode byte.
@@ -79,12 +85,13 @@ pub fn opcode_name(op: u8) -> String {
         x if x == Opcode::LTEQ as u8 => "LTEQ",
         x if x == Opcode::EQ as u8 => "EQ",
         x if x == Opcode::NOTEQ as u8 => "NOTEQ",
-        x if x == Opcode::SKIP_ON_TRUE as u8 => "SKIP_ON_TRUE",
+        x if x == Opcode::TEST as u8 => "TEST",
 
         x if x == Opcode::JMP as u8 => "JMP",
 
-        // x if x == Opcode::GET_UPVAL as u8 => "GET_UPVAL",
-        // x if x == Opcode::SET_UPVAL as u8 => "SET_UPVAL",
+        x if x == Opcode::GET_UPVALUE as u8 => "GET_UPVALUE",
+        x if x == Opcode::SET_UPVALUE as u8 => "SET_UPVALUE",
+        x if x == Opcode::CLOSE_UPVALUE as u8 => "CLOSE_UPVALUE",
 
         x if x == Opcode::GET_GLOBAL as u8 => "GET_GLOBAL",
         x if x == Opcode::SET_GLOBAL as u8 => "SET_GLOBAL",
@@ -98,6 +105,7 @@ pub fn opcode_name(op: u8) -> String {
         x if x == Opcode::GET_FIELD as u8 => "GET_FIELD",
         x if x == Opcode::SET_FIELD as u8 => "SET_FIELD",
         x if x == Opcode::APPEND_ARRAY as u8 => "APPEND_ARRAY",
+        x if x == Opcode::LEN as u8 => "LEN",
 
         // Early return for the fallback so we don't allocate unless we have to
         _ => return format!("0x{:02X}", op),
@@ -123,7 +131,11 @@ pub struct Chunk {
     pub constants: Vec<u64>,
     pub string_constants: Vec<String>,
     pub functions: Vec<Chunk>,
+    pub functions_idx: Vec<usize>,
+    pub upvalues: Vec<Upvalue>,
+    pub spans: Vec<Span>,
     pub rust_function: Option<NativeFn>,
+    pub source: Option<Arc<Source>>,
     #[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64", feature = "jit"))]
     pub jit_compiled: Option<unsafe extern "C" fn(*mut VmContext)>,
     pub num_registers: usize,
@@ -137,7 +149,11 @@ impl Chunk {
             constants: Vec::new(),
             string_constants: Vec::new(),
             functions: Vec::new(),
+            functions_idx: Vec::new(),
+            upvalues: Vec::new(),
+            spans: Vec::new(),
             rust_function: None,
+            source: None,
             #[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64", feature = "jit"))]
             jit_compiled: None,
             num_registers: 0,
@@ -262,7 +278,7 @@ impl Chunk {
                 }
 
                 // Control Flow & Branching
-                x if x == Opcode::SKIP_ON_TRUE as u8 => {
+                x if x == Opcode::TEST as u8 => {
                     format!("condition: r{} (skips next instr if truthy)", b2)
                 }
                 x if x == Opcode::JMP as u8 => {
@@ -401,10 +417,10 @@ impl Chunk {
         ));
     }
 
-    pub fn add_skip_on_true(&mut self, condition: u8) {
+    pub fn add_test(&mut self, condition: u8, value: bool) {
         self.track_register(condition);
         self.code
-            .push(pack_u32_4x8(Opcode::SKIP_ON_TRUE as u8, condition, 0, 0));
+            .push(pack_u32_4x8(Opcode::TEST as u8, condition, value as u8, 0));
     }
 
     pub fn add_jump(&mut self, offset: i32) {
@@ -431,6 +447,13 @@ impl Chunk {
         self.track_register(target);
         self.code
             .push(pack_u32_4x8(Opcode::APPEND_ARRAY as u8, target, value, 0));
+    }
+
+    pub fn add_len(&mut self, target: u8, object: u8) {
+        self.track_register(target);
+        self.track_register(object);
+        self.code
+            .push(pack_u32_4x8(Opcode::LEN as u8, target, object, 0));
     }
 
     pub fn add_get_field(&mut self, target: u8, object: u8, index: u8) {
@@ -580,6 +603,24 @@ impl Chunk {
 
         self.code
             .push(pack_u32_2x8_1x16(Opcode::GET_GLOBAL as u8, target, string_pos));
+    }
+
+    pub fn add_set_upvalue(&mut self, upvalue: u8, value: u8) {
+        self.track_register(value);
+
+        self.code
+            .push(pack_u32_4x8(Opcode::SET_UPVALUE as u8, value, upvalue, 0));
+    }
+
+    pub fn add_get_upvalue(&mut self, upvalue: u8, target: u8) {
+        self.track_register(target);
+
+        self.code
+            .push(pack_u32_4x8(Opcode::GET_UPVALUE as u8, target, upvalue, 0));
+    }
+    
+    pub fn add_close_upvalue(&mut self, from: u8) {
+        self.code.push(pack_u32_4x8(Opcode::CLOSE_UPVALUE as u8, from, 0, 0));
     }
 
     fn resolve_constant(&self, value: u64) -> Option<u16> {

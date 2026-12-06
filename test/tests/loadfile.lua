@@ -1,0 +1,1 @@
+assert(loadfile(".\\test\\tests\\loadfiletest.lua")() == 19, "loadfile failed")

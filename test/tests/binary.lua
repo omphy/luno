@@ -1,0 +1,10 @@
+assert(1 == 1, "== fail")
+assert(1 ~= 2, "~= fail")
+assert(1 + 1 == 2, "+ fail")
+assert(3 - 1 == 2, "- fail")
+assert(2 * 2 == 4, "* fail")
+assert(1 / 2 == 0.5, "/ fail")
+assert(2 ^ 20 == 1048576, "^ fail")
+
+assert(true == true, "boolean == fail")
+assert(false ~= true, "boolean ~= fail")

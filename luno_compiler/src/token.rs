@@ -51,6 +51,8 @@ pub enum Token {
     CurlyBracketOpen,
     #[token("}")]
     CurlyBracketClose,
+    #[token("for")]
+    For,
     #[token("if")]
     If,
     #[token("then")]
@@ -71,6 +73,16 @@ pub enum Token {
     True,
     #[token("false")]
     False,
+    #[token("break")]
+    Break,
+    #[token("and")]
+    And,
+    #[token("or")]
+    Or,
+    #[token("not")]
+    Not,
+    #[token("continue")]
+    Continue,
     #[regex(r"[a-zA-Z_][a-zA-Z0-9_]*", |lex| lex.slice().to_string())]
     Identifier(String),
     #[regex(r"[0-9]+(?:\.[0-9]+)?", |lex| lex.slice().parse::<f64>().ok())]
@@ -81,6 +93,8 @@ pub enum Token {
     Dot,
     #[token(":")]
     Colon,
+    #[token("#")]
+    Hashtag,
     #[regex(r#""([^"\\]|\\.)*""#, |lex| {
         let slice = lex.slice();
         let inner = &slice[1..slice.len() - 1];

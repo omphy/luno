@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use rustc_hash::FxHashMap;
 use slab::Slab;
+use crate::span::{ErrorLocation, Span};
 use crate::*;
 
 // TODO: add metatables for non-table objects
@@ -30,7 +31,7 @@ pub enum Variable {
     Boolean(bool),
 
     // Heap variables, these point to an index on the heap rather than storing it themselves
-    /// Contains a pointer to a heap allocated function/chunk
+    /// Contains a pointer to a heap allocated closure
     Function(usize),
 
     /// Contains a pointer to a heap allocated array
@@ -164,7 +165,7 @@ impl Variable {
 #[derive(Debug, Clone, Copy)]
 pub struct CallFrame {
     /// The index of the function on the heap
-    pub func_idx: usize,
+    pub closure_idx: usize,
     /// The Instruction Pointer
     pub ip: usize,
     /// Where this function's registers start in the global register array
@@ -228,6 +229,7 @@ pub struct Coroutine {
     pub frames: Vec<CallFrame>,
     pub state: CoroutineState,
     pub caller: Option<usize>,
+    pub open_upvalues: Vec<usize>, 
 }
 
 /// Cached metamethods for faster lookup
@@ -371,6 +373,21 @@ impl Table {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Upvalue { pub pos: u8, pub direct: bool }
+
+#[derive(Debug, Default, Clone)]
+pub struct Closure {
+    pub upvalues: Vec<usize>,
+    pub chunk: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum VMUpvalue {
+    Open { co: usize, slot: usize },
+    Closed(Variable),
+}
+
 /// Virtual Machine
 #[derive(Default)]
 pub struct VM {
@@ -389,8 +406,10 @@ pub struct VM {
     pub frames: Vec<CallFrame>,
     
     /* Heap */
-    /// Every allocated function
+    /// Function related stuff
     pub functions: Slab<Chunk>,
+    pub closures: Slab<Closure>,
+    pub upvalues: Slab<VMUpvalue>,
 
     /// Every allocated array
     pub arrays: Slab<Array>,
@@ -419,7 +438,7 @@ pub struct VM {
     pub jit: bool,
 
     /// UNUSED: Intended for when things like spanning is implemented so theres better runtime error handling, 
-    /// but you can turn it off for better performance
+    /// but you can turn it off for better performance. Spanning has been added but not this yet
     pub debug: bool,
 
     /// Custom user defined data, this is intended so that the host application can store data on the VM.
@@ -428,6 +447,8 @@ pub struct VM {
     pub registry: FxHashMap<String, Variable>,
 
     pub yielded: bool,
+    pub co_yielded: bool,
+    pub error_location: Option<ErrorLocation>,
 }
 
 impl VM {
@@ -445,6 +466,7 @@ impl VM {
             frames: Vec::new(),
             state: CoroutineState::Running,
             caller: None,
+            open_upvalues: Vec::new(),
         };
         vm.current_co = vm.coroutines.insert(main_co);
 
@@ -452,6 +474,13 @@ impl VM {
         assert_eq!(vm.intern_string("__index"), __index);
         
         vm
+    }
+
+    pub fn format_error(&self, err: &RuntimeError) -> String {
+        match &self.error_location {
+            Some(loc) => loc.render(&err.to_string()),
+            None => err.to_string(),
+        }
     }
 
     // region:exec
@@ -476,12 +505,14 @@ impl VM {
 
     /// Execute a chunk on the VM.
     pub fn execute(&mut self, main_chunk: Chunk) -> Result<(), RuntimeError> {
+        self.error_location = None;
+
         // Put the main chunk on the heap so the VM can reference it by index
-        let main_idx = self.functions.insert(main_chunk);
+        let closure_idx = self.new_closure(main_chunk);
 
         // Push the very first CallFrame
         self.frames.push(CallFrame {
-            func_idx: main_idx,
+            closure_idx,
             ip: 0,
             register_base: 0, // Starts at register 0
             from_rust: true,
@@ -490,28 +521,48 @@ impl VM {
         self.run()
     }
 
+    pub fn run(&mut self) -> Result<(), RuntimeError> {
+        let mut frame = CallFrame { closure_idx: usize::MAX, ip: 0, register_base: 0, from_rust: false };
+        let result = self.run_inner(&mut frame);
+
+        // Innermost run() wins (nested runs from metamethods/pcall get here first).
+        // frame.ip already points one past the instruction that failed.
+        if result.is_err() && self.error_location.is_none() {
+            self.error_location = self.location_at(frame.closure_idx, frame.ip.saturating_sub(1));
+        }
+        result
+    }
+
+    pub fn location_at(&self, closure_idx: usize, pc: usize) -> Option<ErrorLocation> {
+        let chunk = self.get_chunk(closure_idx).ok()?;
+        let span = *chunk.spans.get(pc)?;
+        if span.is_none() { return None; }
+        Some(ErrorLocation { span, source: chunk.source.clone()? })
+    }
+
     /// Start executing from a main function index
-    pub fn run(&mut self) -> Result<(), RuntimeError> { 
+    fn run_inner(&mut self, frame: &mut CallFrame) -> Result<(), RuntimeError> {
         // Grab top frame
         loop {
-            let mut frame = match self.frames.last().copied() {
+            *frame = match self.frames.last().copied() {   // was: let mut frame = match ...
                 Some(f) => f,
                 None => break,
             };
 
-            let current_func_idx = frame.func_idx;
+            let current_closure_idx = frame.closure_idx;
 
             // Execute instructions for this frame
             loop {
                 if self.yielded {
                     return Ok(());
                 }
+                if self.co_yielded {
+                    self.co_yielded = false;
+                    return Ok(());
+                }
 
                 let instruction = {
-                    let chunk = match self.functions.get(current_func_idx) {
-                        Some(c) => c,
-                        _ => return Err(RuntimeError::InternalError("Invalid frame func_idx".to_string())),
-                    };
+                    let chunk = self.get_chunk(current_closure_idx)?;
                     
                     chunk.code[frame.ip]
                 };
@@ -520,6 +571,9 @@ impl VM {
                 
                 let opcode_byte = (instruction >> 24) as u8;
                 let opcode: Opcode = unsafe { std::mem::transmute(opcode_byte) };
+
+                // eprintln!("[{:>3}] {} base={} frames={}",
+                // frame.ip - 1, bytecode::opcode_name(opcode_byte), frame.register_base, self.frames.len());
 
                 // Math macro
                 macro_rules! binary_op {
@@ -565,10 +619,7 @@ impl VM {
                         
                         // Temporarily borrow the chunk to get the constant
                         let float_val = {
-                            let chunk = match self.functions.get(current_func_idx) {
-                                Some(c) => c,
-                                _ => unreachable!(),
-                            };
+                            let chunk = self.get_chunk(current_closure_idx)?;
                             f64::from_bits(chunk.constants[arg as usize])
                         };
                         
@@ -581,10 +632,7 @@ impl VM {
 
                         // Temporarily borrow the chunk to get the constant
                         let s = {
-                            let chunk = match self.functions.get(current_func_idx) {
-                                Some(c) => c,
-                                _ => unreachable!(),
-                            };
+                            let chunk = self.get_chunk(current_closure_idx)?;
                             // TODO: get rid of .clone
                             chunk.string_constants[arg as usize].clone()
                         };
@@ -595,21 +643,33 @@ impl VM {
 
                     LOADFUNC => {
                         let target = (instruction >> 16) as u8;
-                        let arg = instruction as u16;
+                        let child = instruction as u16;
 
-                        // Create a temporary scope to immutably borrow the heap
-                        // Then find the current chunk and clone the function out of it
-                        let func_to_allocate = {
-                            let chunk = match self.functions.get(current_func_idx) {
-                                Some(c) => c,
-                                _ => unreachable!(), // We know the current executing chunk should be valid
-                            };
-                            // TODO: get rid of .clone
-                            chunk.functions[arg as usize].clone()
-                        };
+                        let closure = self.make_closure(current_closure_idx, child as usize, frame.register_base)?;
+                        self.set_register(target as usize, Variable::Function(closure));
+                    }
 
-                        let func_idx = self.functions.insert(func_to_allocate);
-                        self.set_register(target as usize, Variable::Function(func_idx));
+                    GET_UPVALUE => {
+                        let target = (instruction >> 16) as u8;
+                        let idx = (instruction >> 8) as u8;
+
+                        let id = self.upvalue_id(current_closure_idx, idx)?;
+                        let value = self.read_upvalue(id);
+                        self.set_register(target as usize, value);
+                    }
+
+                    SET_UPVALUE => {
+                        let src = (instruction >> 16) as u8;
+                        let idx = (instruction >> 8) as u8;
+
+                        let id = self.upvalue_id(current_closure_idx, idx)?;
+                        let value = self.get_register(src);
+                        self.write_upvalue(id, value);
+                    }
+
+                    CLOSE_UPVALUE => {
+                        let reg = (instruction >> 16) as u8;
+                        self.close_upvalue_at(self.current_co, frame.register_base + reg as usize);
                     }
 
                     LOADBOOL => {
@@ -657,16 +717,18 @@ impl VM {
 
                     // region:branching
                     
-                    SKIP_ON_TRUE => {
+                    TEST => {
                         let condition = (instruction >> 16) as u8;
-                        if self.get_register(condition).is_truthy() {
-                            frame.ip += 1; // Look how much cleaner and faster this is!
+                        let val = (instruction >> 8) as u8;
+
+                        if self.get_register(condition).is_truthy() as u8 == val {
+                            frame.ip += 1;
                         }
                     }
                     
                     JMP => {
                         let offset = ((instruction << 8) as i32) >> 8;
-                        frame.ip = frame.ip.wrapping_add_signed((offset - 1) as isize); // No last_mut() needed!
+                        frame.ip = frame.ip.wrapping_add_signed((offset - 1) as isize);
                     }
                     
                     // endregion:branching
@@ -717,10 +779,7 @@ impl VM {
 
                         // Temporarily borrow heap to get the string name
                         let name = {
-                            let chunk = match self.functions.get(current_func_idx) {
-                                Some(c) => c,
-                                _ => unreachable!(),
-                            };
+                            let chunk = self.get_chunk(current_closure_idx)?;
                             &chunk.string_constants[name_pos as usize]
                         };
                         
@@ -734,10 +793,7 @@ impl VM {
                         let name_pos = instruction as u16;
                         
                         let name = {
-                            let chunk = match self.functions.get(current_func_idx) {
-                                Some(c) => c,
-                                _ => unreachable!(),
-                            };
+                            let chunk = self.get_chunk(current_closure_idx)?;
                             &chunk.string_constants[name_pos as usize]
                         };
                         
@@ -774,7 +830,7 @@ impl VM {
                         if context_changed {
                             break;
                         } else {
-                            frame = *self.frames.last().unwrap();
+                            *frame = *self.frames.last().unwrap();
                         }
                     }
 
@@ -782,50 +838,29 @@ impl VM {
                         let start = (instruction >> 8) as u8;
                         let arg_count = instruction as u8;
                         
-                        // Decode if there are multiple return values
                         let multret = (arg_count & 0x80) != 0;
                         let fixed_arg_count = arg_count & 0x7F;
                             
-                        // Build a new return buffer so we don't append to the old one
                         let mut final_returns = Vec::with_capacity(fixed_arg_count as usize + if multret { self.return_values.len() } else { 0 });
-                        
                         for i in 0..fixed_arg_count {
                             final_returns.push(self.get_register(start + i));
                         }
-                        
-                        // Append the results of the previous call
                         if multret {
                             final_returns.extend_from_slice(&self.return_values);
                         }
-                        
                         self.return_values = final_returns;
 
                         let popped = self.frames.pop().unwrap();
+                        self.close_upvalues(self.current_co, popped.register_base);
                         self.registers.truncate(popped.register_base);
 
                         // If this specific frame was pushed by Rust, exit run() to hand control back
                         if popped.from_rust {
-                            if self.current_co != 0 && self.frames.is_empty() {
-                                let caller = self.coroutines[self.current_co].caller.unwrap_or(0);
-                                self.coroutines[self.current_co].state = CoroutineState::Dead;
-                                self.swap_context(caller);
-                            }
                             return Ok(()); 
                         }
 
                         // Otherwise resume standard bytecode execution
-                        if self.frames.is_empty() {
-                            if self.current_co != 0 {
-                                let caller = self.coroutines[self.current_co].caller.unwrap_or(0);
-                                self.coroutines[self.current_co].state = CoroutineState::Dead;
-                                self.swap_context(caller);
-                                break;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break; // break inner loop, outer loop reloads parent frame
-                        }
+                        break;
                     }
 
                     GET_RET => {
@@ -857,10 +892,7 @@ impl VM {
                         let arr_reg = (instruction >> 8) as u8;
                         let idx_reg = instruction as u8;
 
-                        let indexing = match self.functions.get(current_func_idx) {
-                            Some(c) => c.array_indexing,
-                            _ => unreachable!(),
-                        };
+                        let indexing = self.get_chunk(current_closure_idx)?.array_indexing;
 
                         let arr = self.get_register(arr_reg);
                         let idx = self.get_register(idx_reg);
@@ -876,10 +908,7 @@ impl VM {
                         let idx_var = self.get_register(index);
                         let value_to_set = self.get_register(val);
 
-                        let indexing = match self.functions.get(current_func_idx) {
-                            Some(c) => c.array_indexing,
-                            _ => unreachable!(),
-                        };
+                        let indexing = self.get_chunk(current_closure_idx)?.array_indexing;
 
                         // Read and validate the target register
                         match target_var {
@@ -973,6 +1002,87 @@ impl VM {
                             }
                         }
                     }
+                    LEN => {
+                        let target = (instruction >> 16) as u8;
+                        let src = (instruction >> 8) as u8;
+
+                        let len = match self.get_register(src) {
+                            Variable::Table(tb_idx) => {
+                                let table = match self.tables.get(tb_idx) {
+                                    Some(t) => t,
+                                    None => {
+                                        return Err(RuntimeError::InternalError(format!(
+                                            "invalid table handle {tb_idx}"
+                                        )));
+                                    }
+                                };
+
+                                // If index 0 is nil, the table length is 0
+                                if table.get(Variable::Float(0.0)) == Variable::Nil {
+                                    0
+                                } else {
+                                    // find a `high` where table[high] == nil
+                                    let mut low: usize = 0;
+                                    let mut high: usize = 1;
+
+                                    while table.get(Variable::Float(high as f64)) != Variable::Nil {
+                                        low = high;
+                                        high = high.checked_mul(2).unwrap_or(usize::MAX);
+                                        if high == usize::MAX {
+                                            break;
+                                        }
+                                    }
+
+                                    // Binary search between low and high
+                                    while high - low > 1 {
+                                        let mid = low + (high - low) / 2;
+                                        if table.get(Variable::Float(mid as f64)) == Variable::Nil {
+                                            high = mid;
+                                        } else {
+                                            low = mid;
+                                        }
+                                    }
+
+                                    // low is the index of the last non-nil element
+                                    low + 1
+                                }
+                            }
+
+                            Variable::Array(array_idx) => {
+                                let array = match self.arrays.get(array_idx) {
+                                    Some(t) => t,
+                                    None => {
+                                        return Err(RuntimeError::InternalError(format!(
+                                            "invalid table handle {array_idx}"
+                                        )));
+                                    }
+                                };
+
+                                let mut len = array.len();
+                                while len > 0 && array.get(len - 1) == Variable::Nil {
+                                    len -= 1;
+                                }
+
+                                len
+                            }
+                            Variable::String(s) => match self.strings.get(s) {
+                                    Some(string) => string.len(),
+                                    None => {
+                                        return Err(RuntimeError::InternalError(format!(
+                                            "invalid string handle {s}"
+                                        )));
+                                    }
+                                },
+                            ty => {
+                                return Err(RuntimeError::TypeError(format!(
+                                    "attempt to get length of a {} value",
+                                    ty.type_name()
+                                )));
+                            }
+                        };
+
+                        self.set_register(target as usize, Variable::Float(len as f64));
+                    }
                     // endregion:arrays
 
                     // This is intended for debugging
@@ -985,69 +1095,57 @@ impl VM {
         Ok(())
     }
 
+    // CONSIDER: merge rcall and call somehow maybe?? idk its just a bit weird to have 2 functions for calling that only swap one single variable
     fn rcall(&mut self, func: Variable, args: &[Variable], from_rust: bool) -> Result<bool, RuntimeError> {
-        // Validate that the variable is actually a function
-        let func_idx = match func {
+        let closure_idx = match func {
             Variable::Function(idx) => idx,
             _ => return Err(RuntimeError::TypeError(
                 format!("attempt to call a {} value", func.type_name())
             )),
         };
 
-        let rust_func = match self.functions.get(func_idx) {
-            Some(c) => c.rust_function,
-            None => {
-                return Err(RuntimeError::InternalError(
-                    format!("Invalid function handle {func_idx}")
-                ))
-            }
-        };
-
-        let prev_co = self.current_co;
-        let prev_frames = self.frames.len();
+        let rust_func = self.get_chunk(closure_idx)?.rust_function;
 
         if let Some(func) = rust_func {
             self.call_stack.clear();
             self.call_stack.extend_from_slice(args);
             
-            // Execute the Rust function directly
             self.native_depth += 1;
             let result = func(self);
             self.native_depth -= 1;
             result?;
 
-            if self.yielded {
-                return Ok(true); 
-            }
-            
-            // Returns true if the rust function triggered a coroutine swap or pushed a bytecode frame
-            Ok(self.current_co != prev_co || self.frames.len() != prev_frames)
+            // Only break out of the instruction loop if yielding the VM or coroutine
+            Ok(self.yielded || self.co_yielded)
         } else {
             let new_base = self.registers.len();
             self.registers.extend_from_slice(args);
             
             self.frames.push(CallFrame {
-                func_idx,
+                closure_idx,
                 ip: 0,
                 register_base: new_base,
                 from_rust,
             });
 
-            // Only recursively run if invoked by Rust to ensure directd
+            // If invoked from Rust (pcall, metamethod, host API), run until done
             if from_rust {
-                self.run()?;
+                self.native_depth += 1;
+                let res = self.run();
+                self.native_depth -= 1;
+                res?;
             }
             
+            // Break inner loop so outer loop loads the new CallFrame
             Ok(true) 
         }
     }
 
-    /// Calls a function and passes the given arguments.
-    /// 
-    /// Returns `true` if the VM context was modified (e.g., a new frame was pushed or a coroutine swapped)
-    /// which signals that the execution loop needs to yield/restart its context.
-    pub fn call(&mut self, func: Variable, args: &[Variable]) -> Result<bool, RuntimeError> {
-        self.rcall(func, args, true)
+    /// Calls a function from Rust synchronously
+    pub fn call(&mut self, func: Variable, args: &[Variable]) -> Result<(), RuntimeError> {
+        if self.native_depth == 0 { self.error_location = None; }
+        self.rcall(func, args, true)?;
+        Ok(())
     }
 
     // endregion:exec
@@ -1211,4 +1309,233 @@ impl VM {
         self.interned_strings.retain(|_, idx| marked_strings.contains(idx));
         self.strings.retain(|idx, _| marked_strings.contains(&idx));
     }
+
+    pub fn table_get(&mut self, table_idx: usize, key: Variable) -> Result<Variable, RuntimeError> {
+        // We use a block to strictly scope the immutable borrow of `self.tables`.
+        // This is necessary because calling an __index function requires a mutable borrow of `self`.
+        let (raw_val, metatable_idx) = {
+            let table = self.tables.get(table_idx).ok_or_else(|| {
+                RuntimeError::InternalError(format!("Invalid table handle {table_idx}"))
+            })?;
+            
+            (table.get(key), table.metatable)
+        };
+
+        // If it's found in the table directly, return it.
+        if raw_val != Variable::Nil {
+            return Ok(raw_val);
+        }
+
+        // Fall back to the __index metamethod if it exists.
+        if let Some(mt) = metatable_idx {
+            let method = {
+                let metamethods = self.tables.get(mt)
+                    .ok_or_else(|| RuntimeError::InternalError(format!("Invalid metatable handle {mt}")))?
+                    .metamethods.as_ref()
+                    .ok_or_else(|| RuntimeError::InternalError(format!("Table {mt} was not activated with activate_metamethods()")))?;
+                
+                metamethods.get(__index)
+            };
+
+            match method {
+                // If __index is a function, call it with (table, key)
+                Variable::Function(_) => {
+                    let table_var = Variable::Table(table_idx);
+                    self.call(method, &[table_var, key])?;
+                    
+                    // Grab the result from the return buffer
+                    Ok(self.return_values.first().copied().unwrap_or(Variable::Nil))
+                }
+                // If __index is nil, it falls through and returns Nil
+                Variable::Nil => Ok(Variable::Nil),
+                // If __index is another table (or object), recursively index it!
+                _ => self.index_object(method, key),
+            }
+        } else {
+            Ok(Variable::Nil)
+        }
+    }
+
+    /// General object indexing helper for resolving chains of `__index` lookups.
+    pub fn index_object(&mut self, obj: Variable, key: Variable) -> Result<Variable, RuntimeError> {
+        match obj {
+            Variable::Table(table_idx) => self.table_get(table_idx, key),
+            Variable::Userdata(userdata_idx) => {
+                let metatable_idx = {
+                    let ud = self.userdatas.get(userdata_idx).ok_or_else(|| {
+                        RuntimeError::InternalError(format!("Invalid userdata handle {userdata_idx}"))
+                    })?;
+                    ud.metatable
+                };
+
+                if let Some(mt) = metatable_idx {
+                    let method = {
+                        let metamethods = self.tables.get(mt)
+                            .ok_or_else(|| RuntimeError::InternalError(format!("Invalid metatable handle {mt}")))?
+                            .metamethods.as_ref()
+                            .ok_or_else(|| RuntimeError::InternalError(format!("Table {mt} was not activated with activate_metamethods()")))?;
+                        
+                        metamethods.get(__index)
+                    };
+
+                    match method {
+                        Variable::Function(_) => {
+                            self.call(method, &[obj, key])?;
+                            Ok(self.return_values.first().copied().unwrap_or(Variable::Nil))
+                        }
+                        Variable::Nil => Ok(Variable::Nil),
+                        _ => self.index_object(method, key),
+                    }
+                } else {
+                    Err(RuntimeError::TypeError("attempted to index userdata".to_string()))
+                }
+            }
+            _ => Err(RuntimeError::TypeError(format!(
+                "attempted to index {}",
+                obj.type_name()
+            )))
+        }
+    }
+
+    fn get_chunk(&self, closure_idx: usize) -> Result<&Chunk, RuntimeError> {
+        let closure = match self.closures.get(closure_idx) {
+            Some(c) => c,
+            None => return Err(RuntimeError::InternalError("Invalid frame closure".to_string())),
+        };
+        
+        match self.functions.get(closure.chunk) {
+            Some(c) => Ok(c),
+            None => return Err(RuntimeError::InternalError("Invalid chunk handle".to_string())),
+        }
+    }
+
+    /// Used for adding new chunks to the VM.
+    /// 
+    /// Recursively flattens a Chunk tree into the VM's function list, 
+    /// returning the index of the root chunk.
+    pub fn load_chunk(&mut self, mut chunk: Chunk) -> usize {
+        // If this chunk has nested child chunks, process them first
+        let mut functions_idx = Vec::with_capacity(chunk.functions.len());
+        
+        // We drain the `functions` array so we take ownership of the child chunks
+        for child in chunk.functions.drain(..) {
+            // Recursively load the child and get its Slab ID
+            let child_idx = self.load_chunk(child);
+            functions_idx.push(child_idx);
+        }
+        
+        // Store the idx in the chunk
+        chunk.functions_idx = functions_idx;
+        self.functions.insert(chunk)
+    }
+
+    pub fn new_closure(&mut self, chunk: Chunk) -> usize {
+        let chunk_idx = self.load_chunk(chunk);
+        self.closures.insert(Closure { upvalues: Vec::new(), chunk: chunk_idx })
+    }
+
+    fn stack(&self, co: usize) -> &Vec<Variable> {
+        if co == self.current_co { &self.registers } else { &self.coroutines[co].registers }
+    }
+    fn stack_mut(&mut self, co: usize) -> &mut Vec<Variable> {
+        if co == self.current_co { &mut self.registers } else { &mut self.coroutines[co].registers }
+    }
+
+    fn upvalue_id(&self, closure: usize, idx: u8) -> Result<usize, RuntimeError> {
+        self.closures[closure].upvalues.get(idx as usize).copied()
+            .ok_or_else(|| RuntimeError::InternalError(format!("invalid upvalue index {idx}")))
+    }
+
+    pub fn read_upvalue(&self, id: usize) -> Variable {
+        match self.upvalues[id] {
+            VMUpvalue::Open { co, slot } => self.stack(co).get(slot).copied().unwrap_or(Variable::Nil),
+            VMUpvalue::Closed(v) => v,
+        }
+    }
+
+    pub fn write_upvalue(&mut self, id: usize, value: Variable) {
+        let uv = self.upvalues[id];
+        match uv {
+            VMUpvalue::Open { co, slot } => {
+                let stack = self.stack_mut(co);
+                if slot >= stack.len() { stack.resize(slot + 1, Variable::Nil); }
+                stack[slot] = value;
+            }
+            VMUpvalue::Closed(_) => self.upvalues[id] = VMUpvalue::Closed(value),
+        }
+    }
+
+    /// Finds or creates the open upvalue for an absolute slot in the running coroutine.
+    /// `open_upvalues` is kept sorted by slot, ascending.
+    fn capture_upvalue(&mut self, slot: usize) -> usize {
+        let co = self.current_co;
+
+        // `local x` with no initializer emits nothing, so the register may not exist yet.
+        // Materialize it, otherwise a callee frame (base = registers.len()) lands on top of it.
+        if self.registers.len() <= slot {
+            self.registers.resize(slot + 1, Variable::Nil);
+        }
+
+        let mut insert_at = self.coroutines[co].open_upvalues.len();
+        for (i, &id) in self.coroutines[co].open_upvalues.iter().enumerate().rev() {
+            if let VMUpvalue::Open { slot: s, .. } = self.upvalues[id] {
+                if s == slot { return id; } // already captured, share it
+                if s < slot { break; }
+                insert_at = i;
+            }
+        }
+
+        let id = self.upvalues.insert(VMUpvalue::Open { co, slot });
+        self.coroutines[co].open_upvalues.insert(insert_at, id);
+        id
+    }
+
+    /// Closes every open upvalue of `co` at or above `from_slot`.
+    pub fn close_upvalues(&mut self, co: usize, from_slot: usize) {
+        while let Some(&id) = self.coroutines[co].open_upvalues.last() {
+            let VMUpvalue::Open { slot, .. } = self.upvalues[id] else {
+                self.coroutines[co].open_upvalues.pop();
+                continue;
+            };
+            if slot < from_slot { break; }
+
+            let value = self.stack(co).get(slot).copied().unwrap_or(Variable::Nil);
+            self.upvalues[id] = VMUpvalue::Closed(value);
+            self.coroutines[co].open_upvalues.pop();
+        }
+    }
+
+    pub fn close_upvalue_at(&mut self, co: usize, slot: usize) {
+        let found = self.coroutines[co].open_upvalues.iter().position(|&id| {
+            matches!(self.upvalues[id], VMUpvalue::Open { slot: s, .. } if s == slot)
+        });
+        if let Some(i) = found {
+            let id = self.coroutines[co].open_upvalues.remove(i);
+            let value = self.stack(co).get(slot).copied().unwrap_or(Variable::Nil);
+            self.upvalues[id] = VMUpvalue::Closed(value);
+        }
+    }
+
+    fn make_closure(&mut self, parent: usize, child_no: usize, base: usize) -> Result<usize, RuntimeError> {
+        let child_chunk = self.get_chunk(parent)?
+            .functions_idx.get(child_no).copied()
+            .ok_or_else(|| RuntimeError::InternalError(format!("invalid function index {child_no}")))?;
+
+        let descs = self.functions[child_chunk].upvalues.clone();
+        let mut upvalues = Vec::with_capacity(descs.len());
+
+        for desc in descs {
+            let id = if desc.direct {
+                // A local of the function running right now
+                self.capture_upvalue(base + desc.pos as usize)
+            } else {
+                // One of the running closure's own upvalues
+                self.upvalue_id(parent, desc.pos)?
+            };
+            upvalues.push(id);
+        }
+
+        Ok(self.closures.insert(Closure { upvalues, chunk: child_chunk }))
+    }
+
 }

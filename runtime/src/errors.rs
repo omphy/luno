@@ -7,6 +7,8 @@ pub enum RuntimeError {
     InternalError(String),
     ConversionError(String),
     ThreadError(String),
+    AssertionError(String),
+    Error(String), // for a generic error by something like error() for example
 }
 
 impl fmt::Display for RuntimeError {
@@ -17,6 +19,8 @@ impl fmt::Display for RuntimeError {
             RuntimeError::InternalError(msg) => write!(f, "Internal Error: {}", msg),
             RuntimeError::ConversionError(msg) => write!(f, "Conversion Error: {}", msg),
             RuntimeError::ThreadError(msg) => write!(f, "Thread Error: {}", msg),
+            RuntimeError::AssertionError(msg) => write!(f, "Assertion Error: {}", msg),
+            RuntimeError::Error(msg) => write!(f, "Error: {}", msg),
         }
     }
 }
@@ -27,6 +31,7 @@ pub enum CompileError {
     TypeError(String),
     InternalError(String),
     ConversionError(String),
+    SyntaxError(String),
 }
 
 impl fmt::Display for CompileError {
@@ -36,6 +41,7 @@ impl fmt::Display for CompileError {
             CompileError::TypeError(msg) => write!(f, "Type Error: {}", msg),
             CompileError::InternalError(msg) => write!(f, "Internal Error: {}", msg),
             CompileError::ConversionError(msg) => write!(f, "Conversion Error: {}", msg),
+            CompileError::SyntaxError(msg) => write!(f, "Syntax Error: {}", msg),
         }
     }
 }
