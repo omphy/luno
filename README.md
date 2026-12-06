@@ -4,18 +4,8 @@
 
 ## Usage
 ### Running code
-Running code is very straightforward. You create a new Lua runtime and you can simply call `execute` on it with the inputted code.
-```rust
-use luno_compiler::Lua;
+More info will be included here later. For now you can look at test/src/main.rs for a small example. 
 
-// Create a new Lua runtime
-let mut lua = Lua::new();
-
-// Run code and check if there was a runtime error
-if let Err(error) = lua.execute(include_str!("./example.lua")) {
-    println!("{error}");
-}
-```
 ### Stability
 Currently the API *and* written code is completely unstable and can change at any time. While normal Lua code should be mostly stable, custom features like the `global` keyword and `[1, 2, 3]` arrays could be changed or removed entirely if weird edge cases are found with the current implementation or if it's decided that the feature is completely unecessary.
 Additionally code is prone to crashing and there are lots of other issues and unfinished features that still need to be ironed out.
@@ -31,22 +21,36 @@ But unlike other code, most of the experimental JIT related code is inherently a
 
 ## Features
 ### Implemented
-* The standard library features `print`, `coroutine.yield`, `coroutine.resume` and `coroutine.create`.
+* The standard library features
+    * `print`
+    * `assert` - partial, currently extremely basic
+    * `error`
+    * `pcall`
+    * `__VERSION`
+    * `setmetatable`
+    * `math.*` - note that `math.random` is very poorly implemented currently
+    * `coroutine.*` - partial, currently only contains `create`, `resume` and `yield`
 * Function creation and function calling.
 * Global variables (note that currently _G does not exist).
 * `if`, `while` and `do` blocks are all fully implemented.
+* `for` loops have partial implementation.
 * Simple Rust API for interacting with the VM.
 * Coroutine support.
 * Metatables and some metamethods.
+* Spanning error messages.
+* Full upvalue and closures.
+* Smart-ish compiler that can automatically optimize specific bytecode and attempts to do DCE.
 
 ### Unimplemented
 * A garbage collector.
-* Upvalue support.
-* The standard library (apart from the above mentioned parts).
-* `for` loops and `goto`.
+* The standard library apart from the parts mentioned above.
+* Custom steps in `for` loops and `for .. in` loops are not implemented yet.
+* `goto` keyword and labels.
+* `repeat until` loops.
 * Suport for varargs (`...`).
-* Usable error messages.
 * Most metamethods.
+* Table struct definitions, for example `{foo = bar}`.
+* Solid Rust API.
 
 ## Additional Goals
 ### Planned
@@ -63,6 +67,7 @@ But unlike other code, most of the experimental JIT related code is inherently a
 * `ffi` functionality like LuaJIT.
 * Actual arrays `[1, 2, 3]` though this syntax conflicts with Lua's multiline string syntax.
 * `global` as a keyword
+* Additional syntax similar to Luau or LuaJIT's syntax extensions.
 
 ### Not planned
 * Be designed to run on microcontrollers or embedded systems. The runtime and compiler are intended as a scripting language for games or executables.
